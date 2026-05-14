@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # configure_gds.sh — Configure and validate NVIDIA GDS for storage access
 #
-# Usage: configure_gds.sh [-l] [-c] [-t type] [ip_file|ip ...] [-u user] [-k keyfile] [-p port] [-d] [-v] [-f]
+# Usage: configure_gds.sh [-l] [-c] [-t type] [ip_file|ip ...] [-u user] [-k keyfile] [-p port] [-a] [-v] [-f]
 #
-#   -l            Run on the local system (no SSH)
+#   -l            Run on the local system (no SSH; implied if no hosts given)
 #   -c            Validate: check GDS configuration and parse gdscheck -p output
 #   -t type       Storage backend: weka,lustre,nfs,beegfs,gpfs,scatefs,nvme,auto (default: auto)
 #   ip_file       File containing one IP address per line (blank lines and # comments ignored)
@@ -11,7 +11,7 @@
 #   -u user   SSH username (default: root)
 #   -k file   SSH private key file
 #   -p port   SSH port (default: 22)
-#   -d        Dry-run: detect and report only, make no changes
+#   -a        Apply: make changes (default is dry-run)
 #   -v        Verbose: show [INFO] lines per host (normally suppressed)
 #   -f        Force: skip confirmation prompt
 
@@ -31,7 +31,7 @@ DEFAULT_PORT=22
 SSH_USER="$DEFAULT_USER"
 SSH_PORT=$DEFAULT_PORT
 SSH_KEYFILE=""
-DRY_RUN=false
+DRY_RUN=true
 VERBOSE=false
 FORCE=false
 LOCAL_MODE=false
@@ -50,9 +50,9 @@ err()  { echo "[$(date +%H:%M:%S)] ERROR: $*" >&2; }
 
 usage() {
     cat <<EOF
-Usage: $0 [-l] [-c] [-t type] [ip_file|ip ...] [-u user] [-k keyfile] [-p port] [-d] [-v] [-f]
+Usage: $0 [-l] [-c] [-t type] [ip_file|ip ...] [-u user] [-k keyfile] [-p port] [-a] [-v] [-f]
 
-  -l            Run on the local system (no SSH, no hosts needed)
+  -l            Run on the local system (no SSH; implied if no hosts given)
   -c            Validate: check GDS config and run gdscheck -p
   -t type       Storage backend (default: auto)
                   weka, lustre, nfs, beegfs, gpfs, scatefs, nvme, auto
@@ -63,19 +63,20 @@ Usage: $0 [-l] [-c] [-t type] [ip_file|ip ...] [-u user] [-k keyfile] [-p port] 
   -u user   SSH username            (default: root)
   -k file   SSH private key file
   -p port   SSH port                (default: 22)
-  -d        Dry-run (no writes)
+  -a        Apply changes (default is dry-run; shows what would change)
   -v        Verbose (show [INFO] lines)
   -f        Skip confirmation prompt
 
 Examples:
+  $0                                  # same as -l (local mode is the default)
   $0 -l                             # configure local (auto-detect backend)
   $0 -l -t weka                     # configure local for WEKA
   $0 -l -c                          # validate the local system
   $0 hosts.txt -u ubuntu -t lustre  # configure remote hosts for Lustre
-  $0 hosts.txt -u ubuntu            # auto-detect and configure
+  $0 hosts.txt -u ubuntu -a         # auto-detect, configure, and apply
   $0 hosts.txt -u ubuntu -c         # validate remote hosts
-  $0 -l -t nvme -d -v               # NVMe P2P dry-run locally
-  $0 hosts.txt -t lustre,nvme -d -v # multi-backend dry-run
+  $0 -t nvme -v                     # NVMe P2P dry-run locally
+  $0 hosts.txt -t lustre,nvme -v    # multi-backend dry-run
 
 Version: $SCRIPT_VERSION
 EOF
@@ -100,20 +101,19 @@ parse_args() {
         shift
     done
 
-    # In remote mode, at least one host or file is required.
+    # If no targets provided and -l not set, default to local mode.
     if [[ "$LOCAL_MODE" != true && ${#RAW_TARGETS[@]} -eq 0 ]]; then
-        err "At least one IP address, an IP file, or -l (local) is required."
-        usage
+        LOCAL_MODE=true
     fi
 
     OPTIND=1
-    while getopts ":u:k:p:t:dvflc" opt; do
+    while getopts ":u:k:p:t:avflc" opt; do
         case "$opt" in
             u) SSH_USER="$OPTARG" ;;
             k) SSH_KEYFILE="$OPTARG" ;;
             p) SSH_PORT="$OPTARG" ;;
             t) BACKEND_TYPE="$OPTARG" ;;
-            d) DRY_RUN=true ;;
+            a) DRY_RUN=false ;;
             v) VERBOSE=true ;;
             f) FORCE=true ;;
             l) LOCAL_MODE=true ;;
@@ -693,7 +693,7 @@ read_or_create_cufile() {
     local DEFAULT_TEMPLATE='{
   "logging": {
     "dir": "/tmp/",
-    "level": "WARN"
+    "level": "ERROR"
   },
   "properties": {
     "use_compat_mode": false,
@@ -769,6 +769,13 @@ with open(tmpfile) as f:
 changes = []
 props = current.setdefault("properties", {})
 fs = current.setdefault("fs", {})
+logging = current.setdefault("logging", {})
+
+# --- Logging level (must be ERROR for production) ---
+if logging.get("level", "").upper() != "ERROR":
+    old_level = logging.get("level", "(unset)")
+    logging["level"] = "ERROR"
+    changes.append(f"logging.level: {old_level} -> ERROR")
 
 # --- Common RDMA properties (for any RDMA backend) ---
 rdma_backends = {"weka", "lustre", "nfs", "beegfs", "gpfs", "scatefs"}
@@ -880,6 +887,9 @@ PYEOF
 
         # Build jq filter dynamically based on active backends
         local jq_filter=""
+
+        # Logging level
+        jq_filter+='.logging.level = "ERROR" | '
 
         # RDMA properties if any RDMA backend
         if any_backend_needs_rdma; then
@@ -1232,6 +1242,51 @@ main_remote() {
     # Step 2: GPU detection (needed by all backends for PCIe topology)
     detect_gpu_numa_nodes || exit 1
 
+    # Step 2.5: Detect and report component versions
+    echo ""
+    echo "=== Installed Versions ==="
+    local _cuda_ver="" _nfs_ver="" _gds_ver=""
+
+    if command -v nvcc &>/dev/null; then
+        _cuda_ver=$(nvcc --version 2>/dev/null | grep -oP 'release \K[0-9]+\.[0-9]+' | head -1)
+    fi
+    if [[ -z "$_cuda_ver" && -f /usr/local/cuda/version.json ]]; then
+        _cuda_ver=$(python3 -c "import json; print(json.load(open('/usr/local/cuda/version.json'))['cuda']['version'])" 2>/dev/null \
+              | grep -oP '^[0-9]+\.[0-9]+')
+    fi
+    if [[ -z "$_cuda_ver" && -f /usr/local/cuda/version.txt ]]; then
+        _cuda_ver=$(grep -oP '[0-9]+\.[0-9]+' /usr/local/cuda/version.txt | head -1)
+    fi
+    if [[ -z "$_cuda_ver" ]]; then
+        _cuda_ver=$(dpkg -l 'cuda-toolkit-*' 2>/dev/null | awk '/^ii/{print $2}' \
+              | grep -oP '[0-9]+-[0-9]+' | head -1 | tr '-' '.')
+    fi
+    if [[ -z "$_cuda_ver" ]]; then
+        _cuda_ver=$(rpm -qa 'cuda-toolkit-*' 2>/dev/null \
+              | grep -oP '[0-9]+-[0-9]+' | head -1 | tr '-' '.')
+    fi
+    [[ -z "$_cuda_ver" ]] && _cuda_ver="not found"
+
+    _nfs_ver=$(modinfo nvidia_fs 2>/dev/null | awk '/^version:/{print $2}')
+    [[ -z "$_nfs_ver" ]] && _nfs_ver="not found"
+
+    if command -v dpkg &>/dev/null; then
+        _gds_ver=$(dpkg -l 'nvidia-gds*' 2>/dev/null | awk '/^ii/{print $2 " " $3}' | head -1)
+        [[ -z "$_gds_ver" ]] && _gds_ver=$(dpkg -l 'libcufile*' 2>/dev/null | awk '/^ii/{print $2 " " $3}' | head -1)
+    elif command -v rpm &>/dev/null; then
+        _gds_ver=$(rpm -qa 'nvidia-gds*' 2>/dev/null | head -1)
+        [[ -z "$_gds_ver" ]] && _gds_ver=$(rpm -qa 'libcufile*' 2>/dev/null | head -1)
+    fi
+    [[ -z "$_gds_ver" ]] && _gds_ver="not found"
+
+    echo "[VERSION] cuda=$_cuda_ver"
+    echo "[VERSION] nvidia_fs=$_nfs_ver"
+    echo "[VERSION] gds=$_gds_ver"
+    echo ""
+    echo "[INFO]  Verify these components are from the same CUDA toolkit release:"
+    echo "[INFO]  https://docs.nvidia.com/cuda/cuda-toolkit-release-notes/"
+    echo ""
+
     # Step 3: Determine active backends
     declare -ga ACTIVE_BACKENDS=()
     if [[ "$BACKEND_TYPE" == "auto" ]]; then
@@ -1350,6 +1405,78 @@ else
     fail "/etc/cufile.json: missing"
 fi
 
+# cufile.json logging level
+if [[ -f /etc/cufile.json ]]; then
+    _log_level=""
+    if command -v python3 &>/dev/null; then
+        _log_level=$(python3 -c "
+import json, re
+text = open('/etc/cufile.json').read()
+# Strip C/C++ style comments
+text = re.sub(r'//.*', '', text)
+text = re.sub(r'/\*.*?\*/', '', text, flags=re.DOTALL)
+d = json.loads(text)
+print(d.get('logging', {}).get('level', ''))
+" 2>/dev/null)
+    elif command -v jq &>/dev/null; then
+        _log_level=$(jq -r '.logging.level // empty' /etc/cufile.json 2>/dev/null)
+    fi
+    if [[ -n "$_log_level" ]]; then
+        _log_upper="${_log_level^^}"
+        if [[ "$_log_upper" == "ERROR" ]]; then
+            pass "logging.level: ERROR"
+        else
+            fail "logging.level: $_log_level (expected: ERROR)"
+        fi
+    else
+        warn "logging.level: could not determine"
+    fi
+fi
+
+echo ""
+
+# --- Version collection ---
+echo "=== Version Info ==="
+
+CUDA_VER_FOUND=""
+if command -v nvcc &>/dev/null; then
+    CUDA_VER_FOUND=$(nvcc --version 2>/dev/null | grep -oP 'release \K[0-9]+\.[0-9]+' | head -1)
+fi
+if [[ -z "$CUDA_VER_FOUND" && -f /usr/local/cuda/version.json ]]; then
+    CUDA_VER_FOUND=$(python3 -c "import json; print(json.load(open('/usr/local/cuda/version.json'))['cuda']['version'])" 2>/dev/null \
+          | grep -oP '^[0-9]+\.[0-9]+')
+fi
+if [[ -z "$CUDA_VER_FOUND" && -f /usr/local/cuda/version.txt ]]; then
+    CUDA_VER_FOUND=$(grep -oP '[0-9]+\.[0-9]+' /usr/local/cuda/version.txt | head -1)
+fi
+if [[ -z "$CUDA_VER_FOUND" ]]; then
+    CUDA_VER_FOUND=$(dpkg -l 'cuda-toolkit-*' 2>/dev/null | awk '/^ii/{print $2}' \
+          | grep -oP '[0-9]+-[0-9]+' | head -1 | tr '-' '.')
+fi
+if [[ -z "$CUDA_VER_FOUND" ]]; then
+    CUDA_VER_FOUND=$(rpm -qa 'cuda-toolkit-*' 2>/dev/null \
+          | grep -oP '[0-9]+-[0-9]+' | head -1 | tr '-' '.')
+fi
+[[ -z "$CUDA_VER_FOUND" ]] && CUDA_VER_FOUND="unknown"
+echo "[VERSION] cuda=$CUDA_VER_FOUND"
+
+NVIDIAFS_VER=$(modinfo nvidia_fs 2>/dev/null | awk '/^version:/{print $2}')
+[[ -z "$NVIDIAFS_VER" ]] && NVIDIAFS_VER="unknown"
+echo "[VERSION] nvidia_fs=$NVIDIAFS_VER"
+
+GDS_PKG_VER=""
+if command -v dpkg &>/dev/null; then
+    GDS_PKG_VER=$(dpkg -l 'nvidia-gds*' 2>/dev/null | awk '/^ii/{print $3}' | head -1)
+    [[ -z "$GDS_PKG_VER" ]] && GDS_PKG_VER=$(dpkg -l 'libcufile*' 2>/dev/null | awk '/^ii/{print $3}' | head -1)
+elif command -v rpm &>/dev/null; then
+    GDS_PKG_VER=$(rpm -q --qf '%{VERSION}-%{RELEASE}\n' nvidia-gds 2>/dev/null | head -1)
+    [[ -z "$GDS_PKG_VER" || "$GDS_PKG_VER" == *"not installed"* ]] && \
+        GDS_PKG_VER=$(rpm -q --qf '%{VERSION}-%{RELEASE}\n' libcufile 2>/dev/null | head -1)
+fi
+[[ -z "$GDS_PKG_VER" || "$GDS_PKG_VER" == *"not installed"* ]] && GDS_PKG_VER="unknown"
+echo "[VERSION] gds=$GDS_PKG_VER"
+
+info "CUDA=$CUDA_VER_FOUND  nvidia_fs=$NVIDIAFS_VER  GDS=$GDS_PKG_VER"
 echo ""
 
 # --- gdscheck -p ---
@@ -1718,8 +1845,8 @@ run_validate() {
             if [[ "$VERBOSE" == true || "$show_all" == true ]]; then
                 echo "  $line"
             elif [[ "$line" == *"[PASS]"* || "$line" == *"[FAIL]"* || \
-                    "$line" == *"[WARN]"* || "$line" == *"RESULT:"* || \
-                    "$line" == "==="* ]]; then
+                    "$line" == *"[WARN]"* || "$line" == *"[VERSION]"* || \
+                    "$line" == *"RESULT:"* || "$line" == "==="* ]]; then
                 echo "  $line"
             fi
         done <<< "$output"
@@ -1738,6 +1865,61 @@ run_validate() {
 
         i=$(( i + 1 ))
     done
+
+    # Cross-host version consistency check (multi-host only)
+    if [[ ${#HOSTS[@]} -ge 2 ]]; then
+        local -A ver_cuda=() ver_nfs=() ver_gds=()
+        local idx=0
+        for host in "${HOSTS[@]}"; do
+            local hout="$tmpdir/${idx}.out"
+            if [[ -f "$hout" ]]; then
+                ver_cuda["$host"]=$(grep '^\[VERSION\] cuda=' "$hout" | head -1 | sed 's/.*cuda=//')
+                ver_nfs["$host"]=$(grep '^\[VERSION\] nvidia_fs=' "$hout" | head -1 | sed 's/.*nvidia_fs=//')
+                ver_gds["$host"]=$(grep '^\[VERSION\] gds=' "$hout" | head -1 | sed 's/.*gds=//')
+            fi
+            idx=$(( idx + 1 ))
+        done
+
+        local mismatch=false
+        for component in cuda nvidia_fs gds; do
+            local -A seen=()
+            for host in "${HOSTS[@]}"; do
+                local v
+                case "$component" in
+                    cuda)      v="${ver_cuda[$host]:-unknown}" ;;
+                    nvidia_fs) v="${ver_nfs[$host]:-unknown}" ;;
+                    gds)       v="${ver_gds[$host]:-unknown}" ;;
+                esac
+                seen["$v"]=1
+            done
+            if [[ ${#seen[@]} -gt 1 ]]; then
+                if [[ "$mismatch" == false ]]; then
+                    echo "=== Version Consistency ==="
+                    mismatch=true
+                fi
+                echo "[FAIL]  $component version mismatch across hosts:"
+                for host in "${HOSTS[@]}"; do
+                    local v
+                    case "$component" in
+                        cuda)      v="${ver_cuda[$host]:-unknown}" ;;
+                        nvidia_fs) v="${ver_nfs[$host]:-unknown}" ;;
+                        gds)       v="${ver_gds[$host]:-unknown}" ;;
+                    esac
+                    echo "          $host: $v"
+                done
+            fi
+        done
+
+        if [[ "$mismatch" == true ]]; then
+            echo ""
+            echo "[INFO]  Verify all hosts have matching versions from the same CUDA release:"
+            echo "[INFO]  https://docs.nvidia.com/cuda/cuda-toolkit-release-notes/"
+        else
+            echo "=== Version Consistency ==="
+            echo "[PASS]  All hosts running same CUDA, nvidia_fs, and GDS versions"
+        fi
+        echo ""
+    fi
 
     rm -rf "$tmpdir"
 }

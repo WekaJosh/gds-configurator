@@ -51,20 +51,20 @@ On each host it:
 ## Usage
 
 ```
-configure_gds.sh [-l] [-c] [-t type] [ip_file|ip ...] [-u user] [-k keyfile] [-p port] [-d] [-v] [-f]
+configure_gds.sh [-l] [-c] [-t type] [ip_file|ip ...] [-u user] [-k keyfile] [-p port] [-a] [-v] [-f]
 ```
 
 ### Options
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `-l` | — | Run on the local system (no SSH) |
+| `-l` | — | Run on the local system (no SSH; implied if no hosts given) |
 | `-c` | — | Validate: check GDS config and parse `gdscheck -p` output |
 | `-t type` | `auto` | Storage backend: `weka`, `lustre`, `nfs`, `beegfs`, `gpfs`, `scatefs`, `nvme`, `auto`. Comma-separated for multiple. |
 | `-u user` | `root` | SSH username (uses `sudo` automatically if not root) |
 | `-k file` | — | SSH private key file |
 | `-p port` | `22` | SSH port |
-| `-d` | — | Dry-run: plan only, make no changes |
+| `-a` | — | Apply: make changes (default is dry-run, which shows what would change) |
 | `-v` | — | Verbose: show `[INFO]` detection lines per host |
 | `-f` | — | Force: skip the confirmation prompt between plan and apply |
 
@@ -80,32 +80,32 @@ ip [ip ...]   One or more IPs/hostnames directly on the command line
 ## Examples
 
 ```bash
-# Auto-detect backend and configure locally
-sudo ./configure_gds.sh -l
+# Dry-run locally with auto-detect (the default)
+sudo ./configure_gds.sh
 
-# Configure local system for WEKA specifically
-sudo ./configure_gds.sh -l -t weka
-
-# Configure remote hosts for Lustre
-./configure_gds.sh hosts.txt -u ubuntu -t lustre
+# Configure local system for WEKA and apply changes
+sudo ./configure_gds.sh -t weka -a
 
 # Configure for NVMe P2P (no RDMA needed)
-sudo ./configure_gds.sh -l -t nvme
+sudo ./configure_gds.sh -t nvme -a
+
+# Configure remote hosts for Lustre (dry-run)
+./configure_gds.sh hosts.txt -u ubuntu -t lustre
 
 # Multi-backend: Lustre + NVMe on same hosts
-./configure_gds.sh hosts.txt -u ubuntu -t lustre,nvme
+./configure_gds.sh hosts.txt -u ubuntu -t lustre,nvme -a
 
-# Auto-detect and configure remote hosts
-./configure_gds.sh hosts.txt -u ubuntu
+# Auto-detect and apply on remote hosts
+./configure_gds.sh hosts.txt -u ubuntu -a
 
-# Dry-run with verbose output
-./configure_gds.sh hosts.txt -u ubuntu -d -v
+# Verbose dry-run on remote hosts
+./configure_gds.sh hosts.txt -u ubuntu -v
 
-# Skip confirmation (for automation)
-./configure_gds.sh hosts.txt -u ubuntu -f
+# Apply and skip confirmation (for automation)
+./configure_gds.sh hosts.txt -u ubuntu -a -f
 
 # Validate local GDS configuration
-sudo ./configure_gds.sh -l -c
+sudo ./configure_gds.sh -c
 
 # Validate remote hosts
 ./configure_gds.sh hosts.txt -u ubuntu -c
