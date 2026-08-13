@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# configure_gds.sh — Configure and validate NVIDIA GDS for storage access
+# configure_gds.sh — Configure and validate GPU direct storage (NVIDIA GDS / AMD hipFile)
 #
-# Usage: configure_gds.sh [-l] [-c] [-t type] [ip_file|ip ...] [-u user] [-k keyfile] [-p port] [-a] [-v] [-f]
+# Usage: configure_gds.sh [-l] [-c] [-t type] [-g platform] [ip_file|ip ...] [-u user] [-k keyfile] [-p port] [-a] [-v] [-f]
 #
 #   -l            Run on the local system (no SSH; implied if no hosts given)
-#   -c            Validate: check GDS configuration and parse gdscheck -p output
+#   -c            Validate: parse gdscheck -p (NVIDIA) or ais-check (AMD) output
 #   -t type       Storage backend: weka,lustre,nfs,beegfs,gpfs,scatefs,nvme,auto (default: auto)
+#   -g platform   GPU platform: nvidia, amd, auto (default: auto, detected per host)
 #   ip_file       File containing one IP address per line (blank lines and # comments ignored)
 #   ip [ip ...]   One or more IP addresses/hostnames passed directly on the command line
 #   -u user   SSH username (default: root)
@@ -20,8 +21,12 @@ set -euo pipefail
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
-SCRIPT_VERSION="2.0.0"
+SCRIPT_VERSION="2.1.0"
 VALID_BACKENDS="weka lustre nfs beegfs gpfs scatefs nvme"
+# Backends hipFile can serve on AMD GPUs: local NVMe (P2PDMA) and NFS-over-RDMA
+# (via the amdgpu-file driver, ROCm 7.14+). The userspace-RDMA backends
+# (weka, lustre, beegfs, gpfs, scatefs) have no hipFile equivalent.
+AMD_SUPPORTED_BACKENDS="nvme nfs"
 DEFAULT_USER="root"
 DEFAULT_PORT=22
 
@@ -37,6 +42,7 @@ FORCE=false
 LOCAL_MODE=false
 VALIDATE_MODE=false
 BACKEND_TYPE="auto"
+GPU_PLATFORM="auto"
 
 declare -a HOSTS=()
 declare -A HOST_STATUS=()   # host -> SUCCESS | FAILED | SKIPPED
@@ -50,13 +56,15 @@ err()  { echo "[$(date +%H:%M:%S)] ERROR: $*" >&2; }
 
 usage() {
     cat <<EOF
-Usage: $0 [-l] [-c] [-t type] [ip_file|ip ...] [-u user] [-k keyfile] [-p port] [-a] [-v] [-f]
+Usage: $0 [-l] [-c] [-t type] [-g platform] [ip_file|ip ...] [-u user] [-k keyfile] [-p port] [-a] [-v] [-f]
 
   -l            Run on the local system (no SSH; implied if no hosts given)
-  -c            Validate: check GDS config and run gdscheck -p
+  -c            Validate: run gdscheck -p (NVIDIA) or ais-check (AMD) and check config
   -t type       Storage backend (default: auto)
                   weka, lustre, nfs, beegfs, gpfs, scatefs, nvme, auto
                   Comma-separated for multiple: -t lustre,nvme
+                  On AMD GPUs only nvme and nfs are supported (hipFile limits)
+  -g platform   GPU platform: nvidia, amd, auto (default: auto, detected per host)
   ip_file       File with one IP address per line (# comments and blank lines ok)
   ip [ip ...]   One or more IP addresses/hostnames passed directly
 
@@ -69,7 +77,7 @@ Usage: $0 [-l] [-c] [-t type] [ip_file|ip ...] [-u user] [-k keyfile] [-p port] 
 
 Examples:
   $0                                  # same as -l (local mode is the default)
-  $0 -l                             # configure local (auto-detect backend)
+  $0 -l                             # configure local (auto-detect platform + backend)
   $0 -l -t weka                     # configure local for WEKA
   $0 -l -c                          # validate the local system
   $0 hosts.txt -u ubuntu -t lustre  # configure remote hosts for Lustre
@@ -77,6 +85,8 @@ Examples:
   $0 hosts.txt -u ubuntu -c         # validate remote hosts
   $0 -t nvme -v                     # NVMe P2P dry-run locally
   $0 hosts.txt -t lustre,nvme -v    # multi-backend dry-run
+  $0 -g amd -t nvme -a              # AMD host: hipFile local NVMe
+  $0 amd_hosts.txt -u ubuntu -c     # validate AMD hosts (ais-check)
 
 Version: $SCRIPT_VERSION
 EOF
@@ -107,12 +117,13 @@ parse_args() {
     fi
 
     OPTIND=1
-    while getopts ":u:k:p:t:avflc" opt; do
+    while getopts ":u:k:p:t:g:avflc" opt; do
         case "$opt" in
             u) SSH_USER="$OPTARG" ;;
             k) SSH_KEYFILE="$OPTARG" ;;
             p) SSH_PORT="$OPTARG" ;;
             t) BACKEND_TYPE="$OPTARG" ;;
+            g) GPU_PLATFORM="$OPTARG" ;;
             a) DRY_RUN=false ;;
             v) VERBOSE=true ;;
             f) FORCE=true ;;
@@ -122,6 +133,12 @@ parse_args() {
             \?) err "Unknown option: -$OPTARG"; usage ;;
         esac
     done
+
+    # Validate GPU platform
+    case "$GPU_PLATFORM" in
+        auto|nvidia|amd) ;;
+        *) err "Unknown GPU platform: $GPU_PLATFORM (valid: nvidia, amd, auto)"; usage ;;
+    esac
 
     # Validate backend type(s)
     if [[ "$BACKEND_TYPE" != "auto" ]]; then
@@ -135,6 +152,18 @@ parse_args() {
             if [[ "$valid" != true ]]; then
                 err "Unknown backend type: $b (valid: $VALID_BACKENDS)"
                 usage
+            fi
+            # Fail fast when the platform is explicitly AMD and the backend
+            # has no hipFile support (auto-platform is re-checked per host).
+            if [[ "$GPU_PLATFORM" == "amd" ]]; then
+                local amd_ok=false ab
+                for ab in $AMD_SUPPORTED_BACKENDS; do
+                    if [[ "$b" == "$ab" ]]; then amd_ok=true; break; fi
+                done
+                if [[ "$amd_ok" != true ]]; then
+                    err "Backend '$b' is not supported on AMD GPUs (hipFile supports: $AMD_SUPPORTED_BACKENDS)"
+                    exit 1
+                fi
             fi
         done
     fi
@@ -214,6 +243,68 @@ confirm_apply() {
 # ---------------------------------------------------------------------------
 get_remote_script() {
     cat <<'REMOTE_SCRIPT'
+
+detect_gpu_platform() {
+    # Determines the GPU platform for this host. Honors GPU_PLATFORM env
+    # (nvidia | amd | auto). Sets PLATFORM.
+    declare -g PLATFORM="${GPU_PLATFORM:-auto}"
+    if [[ "$PLATFORM" == "auto" ]]; then
+        local has_nvidia=false has_amd=false d
+        if command -v nvidia-smi &>/dev/null && nvidia-smi -L &>/dev/null; then
+            has_nvidia=true
+        fi
+        # AMD: any PCI device bound to the amdgpu driver
+        for d in /sys/bus/pci/drivers/amdgpu/*:*; do
+            [[ -e "$d" ]] && { has_amd=true; break; }
+        done
+        if [[ "$has_nvidia" == true && "$has_amd" == true ]]; then
+            echo "[WARN]  Both NVIDIA and AMD GPUs detected — defaulting to nvidia (use -g amd to override)"
+            PLATFORM="nvidia"
+        elif [[ "$has_nvidia" == true ]]; then
+            PLATFORM="nvidia"
+        elif [[ "$has_amd" == true ]]; then
+            PLATFORM="amd"
+        else
+            echo "[ERROR] No NVIDIA or AMD GPUs detected (nvidia-smi absent/failing, no amdgpu devices)"
+            return 1
+        fi
+    fi
+    echo "[INFO]  GPU platform: $PLATFORM"
+}
+
+detect_amd_gpu_buses() {
+    # AMD equivalent of detect_gpu_numa_nodes: enumerate GPUs bound to the
+    # amdgpu driver and populate the same GPU_NUMA_NODES / VALID_GPU_NUMAS
+    # structures so downstream PCIe topology matching works unchanged.
+    declare -gA GPU_NUMA_NODES=()
+    declare -gA VALID_GPU_NUMAS=()
+
+    local dev
+    for dev in /sys/bus/pci/drivers/amdgpu/*:*; do
+        [[ -e "$dev" ]] || continue
+        local bus_id class numa
+        bus_id=$(basename "$dev")
+        class=$(cat "$dev/class" 2>/dev/null || echo "")
+        # 0x03xxxx = display controller, 0x12xxxx = processing accelerator
+        # (Instinct MI-series). Skip audio/USB functions on the same card.
+        case "$class" in
+            0x03*|0x12*) ;;
+            *) continue ;;
+        esac
+        numa=$(cat "$dev/numa_node" 2>/dev/null || echo "-1")
+        GPU_NUMA_NODES["$bus_id"]="$numa"
+        if [[ "$numa" -ge 0 ]]; then
+            VALID_GPU_NUMAS["$numa"]=1
+        fi
+    done
+
+    local gpu_count="${#GPU_NUMA_NODES[@]}"
+    if [[ "$gpu_count" -eq 0 ]]; then
+        echo "[ERROR] No AMD GPUs found bound to the amdgpu driver"
+        return 1
+    fi
+    echo "[INFO]  Found ${gpu_count} AMD GPU(s)"
+}
 
 detect_gpu_numa_nodes() {
     # Returns associative array GPU_NUMA_NODES[bus_id]=numa and
@@ -469,9 +560,30 @@ backend_nvme_needs_mount_table() { echo "false"; }
 backend_nvme_mount_type()       { echo ""; }
 backend_nvme_gdscheck_name()    { echo "NVMe"; }
 
+# Backends hipFile can serve on AMD GPUs. The userspace-RDMA backends
+# (weka, lustre, beegfs, gpfs, scatefs) rely on libcufile_rdma and have
+# no hipFile equivalent.
+backend_amd_supported() {
+    case "$1" in
+        nvme|nfs) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
 # ============================================================
 # Auto-detection and mount discovery
 # ============================================================
+
+maybe_add_backend() {
+    # Add a detected backend unless the platform can't serve it.
+    local b="$1" extra="${2:-}"
+    if [[ "${PLATFORM:-nvidia}" == "amd" ]] && ! backend_amd_supported "$b"; then
+        echo "[INFO]  Detected $b but it has no hipFile support on AMD GPUs — skipping"
+        return
+    fi
+    ACTIVE_BACKENDS+=("$b")
+    echo "[INFO]  Auto-detected: $b$extra"
+}
 
 auto_detect_backends() {
     # Scan the system for active storage backends.
@@ -480,38 +592,32 @@ auto_detect_backends() {
 
     # Check for WEKA
     if mount -t wekafs 2>/dev/null | grep -q wekafs || command -v weka &>/dev/null; then
-        ACTIVE_BACKENDS+=("weka")
-        echo "[INFO]  Auto-detected: weka"
+        maybe_add_backend "weka"
     fi
 
     # Check for Lustre
     if mount -t lustre 2>/dev/null | grep -q lustre; then
-        ACTIVE_BACKENDS+=("lustre")
-        echo "[INFO]  Auto-detected: lustre"
+        maybe_add_backend "lustre"
     fi
 
     # Check for NFS (includes VAST which uses NFS)
     if mount -t nfs 2>/dev/null | grep -q nfs || mount -t nfs4 2>/dev/null | grep -q nfs4; then
-        ACTIVE_BACKENDS+=("nfs")
-        echo "[INFO]  Auto-detected: nfs"
+        maybe_add_backend "nfs"
     fi
 
     # Check for BeeGFS
     if mount -t beegfs 2>/dev/null | grep -q beegfs || mount -t fuse.beegfs 2>/dev/null | grep -q beegfs; then
-        ACTIVE_BACKENDS+=("beegfs")
-        echo "[INFO]  Auto-detected: beegfs"
+        maybe_add_backend "beegfs"
     fi
 
     # Check for GPFS
     if mount -t gpfs 2>/dev/null | grep -q gpfs; then
-        ACTIVE_BACKENDS+=("gpfs")
-        echo "[INFO]  Auto-detected: gpfs"
+        maybe_add_backend "gpfs"
     fi
 
     # Check for ScaTeFS
     if mount -t scatefs 2>/dev/null | grep -q scatefs; then
-        ACTIVE_BACKENDS+=("scatefs")
-        echo "[INFO]  Auto-detected: scatefs"
+        maybe_add_backend "scatefs"
     fi
 
     # Check for NVMe devices on GPU PCIe buses
@@ -519,8 +625,7 @@ auto_detect_backends() {
         local nvme_count
         nvme_count=$(ls -d /sys/class/nvme/nvme* 2>/dev/null | wc -l)
         if [[ "$nvme_count" -gt 0 ]]; then
-            ACTIVE_BACKENDS+=("nvme")
-            echo "[INFO]  Auto-detected: nvme ($nvme_count controller(s))"
+            maybe_add_backend "nvme" " ($nvme_count controller(s))"
         fi
     fi
 
@@ -1228,63 +1333,260 @@ ensure_rdma_library() {
     fi
 }
 
-# ---- Main remote execution ----
-main_remote() {
-    # Step 1: Prerequisites
-    if ! command -v nvidia-smi &>/dev/null; then
-        echo "[ERROR] nvidia-smi not found — is the NVIDIA driver installed?"
+# ---- AMD (hipFile / AMD Infinity Storage) system preparation ----
+detect_rocm_version() {
+    # Detect the installed ROCm major.minor version. Sets ROCM_VER (e.g. "7.14").
+    declare -g ROCM_VER=""
+
+    if [[ -f /opt/rocm/.info/version ]]; then
+        ROCM_VER=$(grep -oE '^[0-9]+\.[0-9]+' /opt/rocm/.info/version | head -1)
+    fi
+    if [[ -z "$ROCM_VER" ]] && command -v hipconfig &>/dev/null; then
+        ROCM_VER=$(hipconfig --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+' | head -1)
+    fi
+    if [[ -z "$ROCM_VER" ]]; then
+        ROCM_VER=$(dpkg -l 'rocm-core*' 2>/dev/null | awk '/^ii/{print $3}' \
+              | grep -oE '^[0-9]+\.[0-9]+' | head -1)
+    fi
+    if [[ -z "$ROCM_VER" ]]; then
+        ROCM_VER=$(rpm -q --qf '%{VERSION}\n' rocm-core 2>/dev/null \
+              | grep -oE '^[0-9]+\.[0-9]+' | head -1)
+    fi
+
+    if [[ -n "$ROCM_VER" ]]; then
+        echo "[INFO]  Detected ROCm version: $ROCM_VER"
+    else
+        echo "[WARN]  Could not detect ROCm version"
+    fi
+}
+
+kernel_config_has() {
+    # Echo "y" if the kernel config option is enabled, "n" if not,
+    # "unknown" if no config source is readable.
+    local opt="$1" cfg="/boot/config-$(uname -r)"
+    if [[ -f "$cfg" ]]; then
+        if grep -qE "^${opt}=(y|m)" "$cfg"; then echo "y"; else echo "n"; fi
+    elif [[ -f /proc/config.gz ]] && command -v zcat &>/dev/null; then
+        if zcat /proc/config.gz 2>/dev/null | grep -qE "^${opt}=(y|m)"; then echo "y"; else echo "n"; fi
+    else
+        echo "unknown"
+    fi
+}
+
+ensure_ais_installed() {
+    # AMD equivalent of ensure_gds_installed. hipFile ships with ROCm 7.14+
+    # (early-access from 7.2), so this checks and reports rather than
+    # auto-installing — there is no single package analog to nvidia-gds.
+    detect_rocm_version
+    if [[ -n "$ROCM_VER" ]]; then
+        local maj min
+        maj="${ROCM_VER%%.*}"
+        min="${ROCM_VER#*.}"
+        if (( maj < 7 || (maj == 7 && min < 2) )); then
+            echo "[ERROR] ROCm $ROCM_VER found — hipFile requires ROCm 7.2 or newer (7.14+ recommended)"
+            exit 1
+        elif (( maj == 7 && min < 14 )); then
+            echo "[WARN]  ROCm $ROCM_VER: hipFile is production-ready as of ROCm 7.14 — this release is early-access"
+        fi
+    else
+        echo "[WARN]  ROCm not detected — install ROCm 7.2+ (7.14+ recommended) for hipFile support"
+    fi
+
+    if lsmod | grep -q '^amdgpu'; then
+        echo "[INFO]  amdgpu kernel module loaded"
+    else
+        echo "[ERROR] amdgpu kernel module not loaded"
         exit 1
     fi
 
-    # Check that GDS (nvidia-fs) is installed; install if missing
-    ensure_gds_installed
+    # Kernel P2PDMA is required for the hipFile fast path (local NVMe)
+    local p2p
+    p2p=$(kernel_config_has CONFIG_PCI_P2PDMA)
+    case "$p2p" in
+        y) echo "[INFO]  Kernel CONFIG_PCI_P2PDMA: enabled" ;;
+        n) echo "[ERROR] Kernel CONFIG_PCI_P2PDMA: disabled — hipFile P2P DMA cannot work"
+           echo "[ERROR] A kernel built with CONFIG_PCI_P2PDMA=y is required"
+           exit 1 ;;
+        *) echo "[WARN]  Kernel CONFIG_PCI_P2PDMA: could not determine (no /boot/config-* or /proc/config.gz)" ;;
+    esac
 
-    # Step 2: GPU detection (needed by all backends for PCIe topology)
-    detect_gpu_numa_nodes || exit 1
+    # hipFile library and ais-check tool
+    if ldconfig -p 2>/dev/null | grep -q libhipfile || ls /opt/rocm/lib/libhipfile* &>/dev/null; then
+        echo "[INFO]  libhipfile found"
+    else
+        echo "[WARN]  libhipfile not found — install the hipFile package for your ROCm release"
+    fi
+    if [[ -x /opt/rocm/bin/ais-check ]] || command -v ais-check &>/dev/null; then
+        echo "[INFO]  ais-check found"
+    else
+        echo "[WARN]  ais-check not found — AMD Infinity Storage support cannot be verified (-c will fail)"
+    fi
+}
+
+check_amd_large_bar() {
+    # hipFile needs Large BAR (full VRAM aperture) for P2P DMA. Check the
+    # largest memory BAR on each GPU; small BARs (256 MiB) mean Resizable
+    # BAR / Large BAR is disabled in firmware.
+    local bus_id all_large=true
+    for bus_id in "${!GPU_NUMA_NODES[@]}"; do
+        local res="/sys/bus/pci/devices/${bus_id}/resource"
+        [[ -f "$res" ]] || continue
+        local max=0 start end flags
+        while read -r start end flags; do
+            [[ -z "$start" || "$start" == "$end" ]] && continue
+            local size=$(( end - start + 1 ))
+            (( size > max )) && max=$size
+        done < "$res"
+        if (( max < 1073741824 )); then  # < 1 GiB
+            echo "[WARN]  GPU $bus_id: largest BAR is $(( max / 1048576 )) MiB — Large BAR appears disabled (enable Resizable BAR in BIOS)"
+            all_large=false
+        fi
+    done
+    if [[ "$all_large" == true ]]; then
+        echo "[INFO]  Large BAR: enabled on all AMD GPUs"
+    fi
+}
+
+configure_amd_host() {
+    # Apply host configuration for hipFile. Unlike cuFile there is no
+    # /etc/cufile.json equivalent — configuration is kernel module options
+    # and environment variables.
+    local changes=0
+
+    # 1. NVMe multipath must be disabled for hipFile local NVMe
+    local mp_runtime="" mp_conf_ok=false
+    if [[ -f /sys/module/nvme_core/parameters/multipath ]]; then
+        mp_runtime=$(cat /sys/module/nvme_core/parameters/multipath 2>/dev/null)
+    fi
+    if grep -qsE '^[[:space:]]*options[[:space:]]+nvme_core[[:space:]].*multipath=N' /etc/modprobe.d/*.conf 2>/dev/null; then
+        mp_conf_ok=true
+    fi
+    if [[ "$mp_conf_ok" == false ]]; then
+        if [[ "$DRY_RUN" == "true" ]]; then
+            echo "[DRY-RUN] Would write /etc/modprobe.d/hipfile-nvme.conf (options nvme_core multipath=N)"
+        else
+            echo "options nvme_core multipath=N" > /etc/modprobe.d/hipfile-nvme.conf
+            echo "[CHANGE] Wrote /etc/modprobe.d/hipfile-nvme.conf (nvme_core multipath=N)"
+        fi
+        changes=1
+    fi
+    if [[ "$mp_runtime" == "Y" ]]; then
+        echo "[WARN]  nvme_core multipath is currently active — the setting takes effect after a reboot (or nvme_core reload)"
+    fi
+
+    # 2. Disable hipFile compat mode (parity with use_compat_mode=false on NVIDIA)
+    local envfile="/etc/profile.d/hipfile.sh"
+    if ! grep -qs 'HIPFILE_ALLOW_COMPAT_MODE=false' "$envfile"; then
+        if [[ "$DRY_RUN" == "true" ]]; then
+            echo "[DRY-RUN] Would write $envfile (export HIPFILE_ALLOW_COMPAT_MODE=false)"
+        else
+            echo 'export HIPFILE_ALLOW_COMPAT_MODE=false' > "$envfile"
+            echo "[CHANGE] Wrote $envfile (HIPFILE_ALLOW_COMPAT_MODE=false)"
+        fi
+        changes=1
+    fi
+
+    # 3. Filesystem compatibility on NVMe mounts (hipFile: ext4 or xfs only)
+    local b
+    for b in "${ACTIVE_BACKENDS[@]}"; do
+        if [[ "$b" == "nvme" ]]; then
+            local dev mnt fstype
+            while read -r dev mnt fstype _; do
+                [[ "$dev" == /dev/nvme* ]] || continue
+                case "$fstype" in
+                    ext4|xfs)
+                        echo "[INFO]  $mnt ($dev, $fstype) is hipFile-compatible" ;;
+                    *)
+                        echo "[WARN]  $mnt ($dev, $fstype) — hipFile supports only ext4 (data=ordered) and xfs" ;;
+                esac
+            done < /proc/mounts
+            break
+        fi
+    done
+
+    if [[ "$changes" -eq 0 ]]; then
+        echo "[INFO]  No changes needed — configuration already up to date"
+    fi
+}
+
+# ---- Main remote execution ----
+main_remote() {
+    # Step 1: GPU platform (nvidia or amd)
+    detect_gpu_platform || exit 1
+
+    # Step 2: Platform prerequisites + GPU PCIe topology
+    if [[ "$PLATFORM" == "nvidia" ]]; then
+        # Check that GDS (nvidia-fs) is installed; install if missing
+        ensure_gds_installed
+        detect_gpu_numa_nodes || exit 1
+    else
+        detect_amd_gpu_buses || exit 1
+        ensure_ais_installed
+        check_amd_large_bar
+    fi
 
     # Step 2.5: Detect and report component versions
     echo ""
     echo "=== Installed Versions ==="
-    local _cuda_ver="" _nfs_ver="" _gds_ver=""
+    echo "[PLATFORM] $PLATFORM"
+    if [[ "$PLATFORM" == "nvidia" ]]; then
+        local _cuda_ver="" _nfs_ver="" _gds_ver=""
 
-    if command -v nvcc &>/dev/null; then
-        _cuda_ver=$(nvcc --version 2>/dev/null | grep -oP 'release \K[0-9]+\.[0-9]+' | head -1)
-    fi
-    if [[ -z "$_cuda_ver" && -f /usr/local/cuda/version.json ]]; then
-        _cuda_ver=$(python3 -c "import json; print(json.load(open('/usr/local/cuda/version.json'))['cuda']['version'])" 2>/dev/null \
-              | grep -oP '^[0-9]+\.[0-9]+')
-    fi
-    if [[ -z "$_cuda_ver" && -f /usr/local/cuda/version.txt ]]; then
-        _cuda_ver=$(grep -oP '[0-9]+\.[0-9]+' /usr/local/cuda/version.txt | head -1)
-    fi
-    if [[ -z "$_cuda_ver" ]]; then
-        _cuda_ver=$(dpkg -l 'cuda-toolkit-*' 2>/dev/null | awk '/^ii/{print $2}' \
-              | grep -oP '[0-9]+-[0-9]+' | head -1 | tr '-' '.')
-    fi
-    if [[ -z "$_cuda_ver" ]]; then
-        _cuda_ver=$(rpm -qa 'cuda-toolkit-*' 2>/dev/null \
-              | grep -oP '[0-9]+-[0-9]+' | head -1 | tr '-' '.')
-    fi
-    [[ -z "$_cuda_ver" ]] && _cuda_ver="not found"
+        if command -v nvcc &>/dev/null; then
+            _cuda_ver=$(nvcc --version 2>/dev/null | grep -oP 'release \K[0-9]+\.[0-9]+' | head -1)
+        fi
+        if [[ -z "$_cuda_ver" && -f /usr/local/cuda/version.json ]]; then
+            _cuda_ver=$(python3 -c "import json; print(json.load(open('/usr/local/cuda/version.json'))['cuda']['version'])" 2>/dev/null \
+                  | grep -oP '^[0-9]+\.[0-9]+')
+        fi
+        if [[ -z "$_cuda_ver" && -f /usr/local/cuda/version.txt ]]; then
+            _cuda_ver=$(grep -oP '[0-9]+\.[0-9]+' /usr/local/cuda/version.txt | head -1)
+        fi
+        if [[ -z "$_cuda_ver" ]]; then
+            _cuda_ver=$(dpkg -l 'cuda-toolkit-*' 2>/dev/null | awk '/^ii/{print $2}' \
+                  | grep -oP '[0-9]+-[0-9]+' | head -1 | tr '-' '.')
+        fi
+        if [[ -z "$_cuda_ver" ]]; then
+            _cuda_ver=$(rpm -qa 'cuda-toolkit-*' 2>/dev/null \
+                  | grep -oP '[0-9]+-[0-9]+' | head -1 | tr '-' '.')
+        fi
+        [[ -z "$_cuda_ver" ]] && _cuda_ver="not found"
 
-    _nfs_ver=$(modinfo nvidia_fs 2>/dev/null | awk '/^version:/{print $2}')
-    [[ -z "$_nfs_ver" ]] && _nfs_ver="not found"
+        _nfs_ver=$(modinfo nvidia_fs 2>/dev/null | awk '/^version:/{print $2}')
+        [[ -z "$_nfs_ver" ]] && _nfs_ver="not found"
 
-    if command -v dpkg &>/dev/null; then
-        _gds_ver=$(dpkg -l 'nvidia-gds*' 2>/dev/null | awk '/^ii/{print $2 " " $3}' | head -1)
-        [[ -z "$_gds_ver" ]] && _gds_ver=$(dpkg -l 'libcufile*' 2>/dev/null | awk '/^ii/{print $2 " " $3}' | head -1)
-    elif command -v rpm &>/dev/null; then
-        _gds_ver=$(rpm -qa 'nvidia-gds*' 2>/dev/null | head -1)
-        [[ -z "$_gds_ver" ]] && _gds_ver=$(rpm -qa 'libcufile*' 2>/dev/null | head -1)
+        if command -v dpkg &>/dev/null; then
+            _gds_ver=$(dpkg -l 'nvidia-gds*' 2>/dev/null | awk '/^ii/{print $2 " " $3}' | head -1)
+            [[ -z "$_gds_ver" ]] && _gds_ver=$(dpkg -l 'libcufile*' 2>/dev/null | awk '/^ii/{print $2 " " $3}' | head -1)
+        elif command -v rpm &>/dev/null; then
+            _gds_ver=$(rpm -qa 'nvidia-gds*' 2>/dev/null | head -1)
+            [[ -z "$_gds_ver" ]] && _gds_ver=$(rpm -qa 'libcufile*' 2>/dev/null | head -1)
+        fi
+        [[ -z "$_gds_ver" ]] && _gds_ver="not found"
+
+        echo "[VERSION] cuda=$_cuda_ver"
+        echo "[VERSION] nvidia_fs=$_nfs_ver"
+        echo "[VERSION] gds=$_gds_ver"
+        echo ""
+        echo "[INFO]  Verify these components are from the same CUDA toolkit release:"
+        echo "[INFO]  https://docs.nvidia.com/cuda/cuda-toolkit-release-notes/"
+    else
+        local _rocm_ver="${ROCM_VER:-not found}" _amdgpu_ver="" _hipfile_ver=""
+
+        _amdgpu_ver=$(modinfo amdgpu 2>/dev/null | awk '/^version:/{print $2}' | head -1)
+        [[ -z "$_amdgpu_ver" ]] && _amdgpu_ver="in-tree ($(uname -r))"
+
+        if command -v dpkg &>/dev/null; then
+            _hipfile_ver=$(dpkg -l 'hipfile*' 2>/dev/null | awk '/^ii/{print $3}' | head -1)
+        elif command -v rpm &>/dev/null; then
+            _hipfile_ver=$(rpm -q --qf '%{VERSION}-%{RELEASE}\n' hipfile 2>/dev/null | grep -v 'not installed' | head -1)
+        fi
+        [[ -z "$_hipfile_ver" ]] && _hipfile_ver="not found"
+
+        echo "[VERSION] rocm=$_rocm_ver"
+        echo "[VERSION] amdgpu=$_amdgpu_ver"
+        echo "[VERSION] hipfile=$_hipfile_ver"
     fi
-    [[ -z "$_gds_ver" ]] && _gds_ver="not found"
-
-    echo "[VERSION] cuda=$_cuda_ver"
-    echo "[VERSION] nvidia_fs=$_nfs_ver"
-    echo "[VERSION] gds=$_gds_ver"
-    echo ""
-    echo "[INFO]  Verify these components are from the same CUDA toolkit release:"
-    echo "[INFO]  https://docs.nvidia.com/cuda/cuda-toolkit-release-notes/"
     echo ""
 
     # Step 3: Determine active backends
@@ -1299,13 +1601,18 @@ main_remote() {
         # Split comma-separated backend list
         local b
         for b in ${BACKEND_TYPE//,/ }; do
+            if [[ "$PLATFORM" == "amd" ]] && ! backend_amd_supported "$b"; then
+                echo "[ERROR] Backend '$b' is not supported on AMD GPUs — hipFile has no userspace-RDMA support"
+                echo "[ERROR] Backends supported on AMD: nvme (local), nfs (NFS-over-RDMA, ROCm 7.14+)"
+                exit 1
+            fi
             ACTIVE_BACKENDS+=("$b")
         done
         echo "[INFO]  Configured backend(s): ${ACTIVE_BACKENDS[*]}"
     fi
 
     # Step 4: RDMA path (only if any active backend needs it)
-    if any_backend_needs_rdma; then
+    if [[ "$PLATFORM" == "nvidia" ]] && any_backend_needs_rdma; then
         if [[ ! -d /sys/class/infiniband ]]; then
             echo "[ERROR] /sys/class/infiniband does not exist — no RDMA subsystem found"
             echo "[ERROR] RDMA is required for backend(s): ${ACTIVE_BACKENDS[*]}"
@@ -1323,6 +1630,14 @@ main_remote() {
 
         ensure_nvidia_peermem
         ensure_rdma_library
+    elif [[ "$PLATFORM" == "amd" ]] && any_backend_needs_rdma; then
+        # Only nfs reaches here on AMD. It is served by the amdgpu-file
+        # kernel driver (ROCm 7.14+), not a userspace RDMA library.
+        if lsmod | grep -q amdgpu_file || modinfo amdgpu_file &>/dev/null; then
+            echo "[INFO]  amdgpu-file driver available (NFS-over-RDMA / NVMeoF)"
+        else
+            echo "[WARN]  amdgpu-file driver not found — NFS-over-RDMA on AMD requires ROCm 7.14+"
+        fi
     fi
 
     # Step 5: NVMe P2P path (only if nvme backend is active)
@@ -1333,6 +1648,12 @@ main_remote() {
             break
         fi
     done
+
+    if [[ "$PLATFORM" == "amd" ]]; then
+        # AMD: no cufile.json — configure module options and env instead
+        configure_amd_host
+        exit 0
+    fi
 
     # Step 6: Discover mount points for backends that need mount tables
     for b in "${ACTIVE_BACKENDS[@]}"; do
@@ -1373,6 +1694,187 @@ pass() { echo "[PASS]  $*"; }
 fail() { echo "[FAIL]  $*"; HAS_FAIL=true; }
 warn() { echo "[WARN]  $*"; }
 info() { echo "[INFO]  $*"; }
+
+kernel_config_has() {
+    local opt="$1" cfg="/boot/config-$(uname -r)"
+    if [[ -f "$cfg" ]]; then
+        if grep -qE "^${opt}=(y|m)" "$cfg"; then echo "y"; else echo "n"; fi
+    elif [[ -f /proc/config.gz ]] && command -v zcat &>/dev/null; then
+        if zcat /proc/config.gz 2>/dev/null | grep -qE "^${opt}=(y|m)"; then echo "y"; else echo "n"; fi
+    else
+        echo "unknown"
+    fi
+}
+
+# --- Platform detection (nvidia | amd | auto) ---
+PLATFORM="${GPU_PLATFORM:-auto}"
+if [[ "$PLATFORM" == "auto" ]]; then
+    if command -v nvidia-smi &>/dev/null && nvidia-smi -L &>/dev/null; then
+        PLATFORM="nvidia"
+    else
+        for d in /sys/bus/pci/drivers/amdgpu/*:*; do
+            [[ -e "$d" ]] && { PLATFORM="amd"; break; }
+        done
+    fi
+    if [[ "$PLATFORM" == "auto" ]]; then
+        fail "No NVIDIA or AMD GPUs detected"
+        echo "RESULT: FAIL — no GPU platform found"
+        exit 1
+    fi
+fi
+info "GPU platform: $PLATFORM"
+
+# ============================================================
+# AMD validation path (hipFile / AMD Infinity Storage)
+# ============================================================
+if [[ "$PLATFORM" == "amd" ]]; then
+    echo "[PLATFORM] amd"
+    echo "=== System Checks ==="
+
+    if lsmod | grep -q '^amdgpu'; then
+        pass "amdgpu module: loaded"
+    else
+        fail "amdgpu module: not loaded"
+    fi
+
+    p2p=$(kernel_config_has CONFIG_PCI_P2PDMA)
+    case "$p2p" in
+        y) pass "Kernel CONFIG_PCI_P2PDMA: enabled" ;;
+        n) fail "Kernel CONFIG_PCI_P2PDMA: disabled (required for hipFile P2P DMA)" ;;
+        *) warn "Kernel CONFIG_PCI_P2PDMA: could not determine" ;;
+    esac
+
+    if [[ -f /sys/module/nvme_core/parameters/multipath ]]; then
+        mp=$(cat /sys/module/nvme_core/parameters/multipath 2>/dev/null)
+        if [[ "$mp" == "N" ]]; then
+            pass "NVMe multipath: disabled"
+        else
+            fail "NVMe multipath: enabled (hipFile requires nvme_core multipath=N)"
+        fi
+    else
+        info "NVMe multipath: nvme_core not loaded"
+    fi
+
+    if ldconfig -p 2>/dev/null | grep -q libhipfile || ls /opt/rocm/lib/libhipfile* &>/dev/null; then
+        pass "libhipfile: found"
+    else
+        fail "libhipfile: not found"
+    fi
+
+    echo ""
+    echo "=== Version Info ==="
+
+    ROCM_VER_FOUND=""
+    if [[ -f /opt/rocm/.info/version ]]; then
+        ROCM_VER_FOUND=$(grep -oE '^[0-9]+\.[0-9]+' /opt/rocm/.info/version | head -1)
+    fi
+    if [[ -z "$ROCM_VER_FOUND" ]] && command -v hipconfig &>/dev/null; then
+        ROCM_VER_FOUND=$(hipconfig --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+' | head -1)
+    fi
+    if [[ -z "$ROCM_VER_FOUND" ]]; then
+        ROCM_VER_FOUND=$(dpkg -l 'rocm-core*' 2>/dev/null | awk '/^ii/{print $3}' | grep -oE '^[0-9]+\.[0-9]+' | head -1)
+    fi
+    if [[ -z "$ROCM_VER_FOUND" ]]; then
+        ROCM_VER_FOUND=$(rpm -q --qf '%{VERSION}\n' rocm-core 2>/dev/null | grep -oE '^[0-9]+\.[0-9]+' | head -1)
+    fi
+    [[ -z "$ROCM_VER_FOUND" ]] && ROCM_VER_FOUND="unknown"
+    echo "[VERSION] rocm=$ROCM_VER_FOUND"
+
+    AMDGPU_VER=$(modinfo amdgpu 2>/dev/null | awk '/^version:/{print $2}' | head -1)
+    [[ -z "$AMDGPU_VER" ]] && AMDGPU_VER="in-tree ($(uname -r))"
+    echo "[VERSION] amdgpu=$AMDGPU_VER"
+
+    HIPFILE_VER=""
+    if command -v dpkg &>/dev/null; then
+        HIPFILE_VER=$(dpkg -l 'hipfile*' 2>/dev/null | awk '/^ii/{print $3}' | head -1)
+    elif command -v rpm &>/dev/null; then
+        HIPFILE_VER=$(rpm -q --qf '%{VERSION}-%{RELEASE}\n' hipfile 2>/dev/null | grep -v 'not installed' | head -1)
+    fi
+    [[ -z "$HIPFILE_VER" ]] && HIPFILE_VER="unknown"
+    echo "[VERSION] hipfile=$HIPFILE_VER"
+
+    info "ROCm=$ROCM_VER_FOUND  amdgpu=$AMDGPU_VER  hipFile=$HIPFILE_VER"
+    echo ""
+
+    # --- ais-check ---
+    AISCHECK=""
+    for candidate in \
+        /opt/rocm/bin/ais-check \
+        $(command -v ais-check 2>/dev/null || true); do
+        if [[ -x "$candidate" ]]; then
+            AISCHECK="$candidate"
+            break
+        fi
+    done
+
+    if [[ -z "$AISCHECK" ]]; then
+        fail "ais-check: not found (checked /opt/rocm/bin/ and PATH)"
+        echo ""
+        echo "RESULT: FAIL — one or more checks failed"
+        exit 1
+    fi
+
+    info "Running: $AISCHECK"
+    echo ""
+
+    AIS_OUTPUT=$("$AISCHECK" 2>&1) || true
+
+    echo "=== AIS Validation ==="
+
+    # ais-check reports capability lines like "Kernel P2PDMA support : True".
+    # Parse every key/value line with a boolean-ish value.
+    parsed_any=false
+    while IFS= read -r line; do
+        [[ "$line" != *:* ]] && continue
+        key="${line%%:*}"
+        val="${line#*:}"
+        key=$(echo "$key" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+        val=$(echo "$val" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+        [[ -z "$key" ]] && continue
+        case "$val" in
+            [Tt]rue*|[Yy]es*|[Ss]upported*|[Ee]nabled*)
+                pass "$key: $val"; parsed_any=true ;;
+            [Ff]alse*|[Nn]o|[Nn]ot\ *|[Dd]isabled*|[Uu]nsupported*)
+                fail "$key: $val"; parsed_any=true ;;
+        esac
+    done <<< "$AIS_OUTPUT"
+
+    if [[ "$parsed_any" == false ]]; then
+        warn "Could not parse ais-check output — raw output follows"
+        echo "$AIS_OUTPUT" | sed 's/^/  /'
+    fi
+
+    # --- GPU status ---
+    echo ""
+    echo "=== GPU Status ==="
+    amd_gpu_count=0
+    for d in /sys/bus/pci/drivers/amdgpu/*:*; do
+        [[ -e "$d" ]] || continue
+        cls=$(cat "$d/class" 2>/dev/null || echo "")
+        case "$cls" in
+            0x03*|0x12*) amd_gpu_count=$(( amd_gpu_count + 1 )) ;;
+        esac
+    done
+    if [[ "$amd_gpu_count" -eq 0 ]]; then
+        fail "No AMD GPUs detected"
+    else
+        pass "$amd_gpu_count AMD GPU(s) bound to amdgpu"
+    fi
+
+    echo ""
+    if [[ "$HAS_FAIL" == true ]]; then
+        echo "RESULT: FAIL — one or more checks failed"
+        exit 1
+    else
+        echo "RESULT: PASS — hipFile (AMD Infinity Storage) is properly configured"
+        exit 0
+    fi
+fi
+
+# ============================================================
+# NVIDIA validation path (GDS / cuFile)
+# ============================================================
+echo "[PLATFORM] nvidia"
 
 # --- System checks ---
 echo "=== System Checks ==="
@@ -1704,9 +2206,9 @@ run_phase() {
     local i=0
 
     # Build the remote command — use sudo when not connecting as root
-    local remote_cmd="DRY_RUN=${dry_run_val} BACKEND_TYPE=${BACKEND_TYPE} bash -s"
+    local remote_cmd="DRY_RUN=${dry_run_val} BACKEND_TYPE=${BACKEND_TYPE} GPU_PLATFORM=${GPU_PLATFORM} bash -s"
     if [[ "$LOCAL_MODE" != true && "$SSH_USER" != "root" ]]; then
-        remote_cmd="sudo DRY_RUN=${dry_run_val} BACKEND_TYPE=${BACKEND_TYPE} bash -s"
+        remote_cmd="sudo DRY_RUN=${dry_run_val} BACKEND_TYPE=${BACKEND_TYPE} GPU_PLATFORM=${GPU_PLATFORM} bash -s"
     fi
 
     # Launch all hosts in parallel
@@ -1715,7 +2217,7 @@ run_phase() {
             set +e  # prevent errexit from hiding results in subshell
             local ec=0 output
             if [[ "$LOCAL_MODE" == true ]]; then
-                output=$(get_remote_script | DRY_RUN="${dry_run_val}" bash -s 2>&1) || ec=$?
+                output=$(get_remote_script | DRY_RUN="${dry_run_val}" BACKEND_TYPE="${BACKEND_TYPE}" GPU_PLATFORM="${GPU_PLATFORM}" bash -s 2>&1) || ec=$?
             else
                 output=$(get_remote_script | ssh "${SSH_OPTS[@]}" "${SSH_USER}@${host}" \
                     "$remote_cmd" 2>&1) || ec=$?
@@ -1799,9 +2301,9 @@ run_validate() {
     local i=0
 
     # Build remote command — use sudo when not root, pass BACKEND_TYPE
-    local remote_cmd="BACKEND_TYPE=${BACKEND_TYPE} bash -s"
+    local remote_cmd="BACKEND_TYPE=${BACKEND_TYPE} GPU_PLATFORM=${GPU_PLATFORM} bash -s"
     if [[ "$LOCAL_MODE" != true && "$SSH_USER" != "root" ]]; then
-        remote_cmd="sudo BACKEND_TYPE=${BACKEND_TYPE} bash -s"
+        remote_cmd="sudo BACKEND_TYPE=${BACKEND_TYPE} GPU_PLATFORM=${GPU_PLATFORM} bash -s"
     fi
 
     for host in "${HOSTS[@]}"; do
@@ -1809,7 +2311,7 @@ run_validate() {
             set +e
             local ec=0 output
             if [[ "$LOCAL_MODE" == true ]]; then
-                output=$(get_validate_script | BACKEND_TYPE="${BACKEND_TYPE}" bash -s 2>&1) || ec=$?
+                output=$(get_validate_script | BACKEND_TYPE="${BACKEND_TYPE}" GPU_PLATFORM="${GPU_PLATFORM}" bash -s 2>&1) || ec=$?
             else
                 output=$(get_validate_script | ssh "${SSH_OPTS[@]}" "${SSH_USER}@${host}" \
                     "$remote_cmd" 2>&1) || ec=$?
@@ -1866,57 +2368,70 @@ run_validate() {
         i=$(( i + 1 ))
     done
 
-    # Cross-host version consistency check (multi-host only)
+    # Cross-host version consistency check (multi-host only).
+    # Hosts are grouped by GPU platform; versions are compared within each
+    # group so mixed NVIDIA/AMD fleets don't flag false mismatches.
     if [[ ${#HOSTS[@]} -ge 2 ]]; then
-        local -A ver_cuda=() ver_nfs=() ver_gds=()
+        local -A host_platform=()
+        local -A host_ver=()   # key: "host|component" -> version
         local idx=0
         for host in "${HOSTS[@]}"; do
             local hout="$tmpdir/${idx}.out"
             if [[ -f "$hout" ]]; then
-                ver_cuda["$host"]=$(grep '^\[VERSION\] cuda=' "$hout" | head -1 | sed 's/.*cuda=//')
-                ver_nfs["$host"]=$(grep '^\[VERSION\] nvidia_fs=' "$hout" | head -1 | sed 's/.*nvidia_fs=//')
-                ver_gds["$host"]=$(grep '^\[VERSION\] gds=' "$hout" | head -1 | sed 's/.*gds=//')
+                local plat
+                plat=$(grep -m1 '^\[PLATFORM\] ' "$hout" 2>/dev/null | awk '{print $2}' || true)
+                host_platform["$host"]="${plat:-unknown}"
+                local comp v
+                for comp in cuda nvidia_fs gds rocm amdgpu hipfile; do
+                    # Not every component exists on every platform — tolerate misses
+                    v=$(grep -m1 "^\[VERSION\] ${comp}=" "$hout" 2>/dev/null | sed "s/^\[VERSION\] ${comp}=//" || true)
+                    if [[ -n "$v" ]]; then
+                        host_ver["${host}|${comp}"]="$v"
+                    fi
+                done
             fi
             idx=$(( idx + 1 ))
         done
 
-        local mismatch=false
-        for component in cuda nvidia_fs gds; do
-            local -A seen=()
+        echo "=== Version Consistency ==="
+        local mismatch=false plat
+        for plat in nvidia amd; do
+            local -a group=()
             for host in "${HOSTS[@]}"; do
-                local v
-                case "$component" in
-                    cuda)      v="${ver_cuda[$host]:-unknown}" ;;
-                    nvidia_fs) v="${ver_nfs[$host]:-unknown}" ;;
-                    gds)       v="${ver_gds[$host]:-unknown}" ;;
-                esac
-                seen["$v"]=1
+                [[ "${host_platform[$host]:-}" == "$plat" ]] && group+=("$host")
             done
-            if [[ ${#seen[@]} -gt 1 ]]; then
-                if [[ "$mismatch" == false ]]; then
-                    echo "=== Version Consistency ==="
-                    mismatch=true
-                fi
-                echo "[FAIL]  $component version mismatch across hosts:"
-                for host in "${HOSTS[@]}"; do
-                    local v
-                    case "$component" in
-                        cuda)      v="${ver_cuda[$host]:-unknown}" ;;
-                        nvidia_fs) v="${ver_nfs[$host]:-unknown}" ;;
-                        gds)       v="${ver_gds[$host]:-unknown}" ;;
-                    esac
-                    echo "          $host: $v"
-                done
+            [[ ${#group[@]} -lt 2 ]] && continue
+
+            local components
+            if [[ "$plat" == "nvidia" ]]; then
+                components="cuda nvidia_fs gds"
+            else
+                components="rocm amdgpu hipfile"
             fi
+
+            local component
+            for component in $components; do
+                local -A seen=()
+                for host in "${group[@]}"; do
+                    seen["${host_ver[${host}|${component}]:-unknown}"]=1
+                done
+                if [[ ${#seen[@]} -gt 1 ]]; then
+                    mismatch=true
+                    echo "[FAIL]  $component version mismatch across $plat hosts:"
+                    for host in "${group[@]}"; do
+                        echo "          $host: ${host_ver[${host}|${component}]:-unknown}"
+                    done
+                fi
+            done
         done
 
         if [[ "$mismatch" == true ]]; then
             echo ""
-            echo "[INFO]  Verify all hosts have matching versions from the same CUDA release:"
-            echo "[INFO]  https://docs.nvidia.com/cuda/cuda-toolkit-release-notes/"
+            echo "[INFO]  Verify all hosts in each platform group run matching component versions"
+            echo "[INFO]  NVIDIA: https://docs.nvidia.com/cuda/cuda-toolkit-release-notes/"
+            echo "[INFO]  AMD:    https://rocm.docs.amd.com/en/latest/components/storage-libs.html"
         else
-            echo "=== Version Consistency ==="
-            echo "[PASS]  All hosts running same CUDA, nvidia_fs, and GDS versions"
+            echo "[PASS]  All hosts running consistent versions within each GPU platform"
         fi
         echo ""
     fi

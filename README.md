@@ -1,21 +1,27 @@
 # configure_gds.sh
 
-Automated NVIDIA GPU Direct Storage (GDS) configuration for any supported storage backend. Configures one or more Linux hosts — locally or via SSH — so that `gdscheck -p` reports a fully working GDS setup.
+Automated GPU direct storage configuration for NVIDIA (GDS / cuFile) and AMD (hipFile / AMD Infinity Storage) hosts, for any supported storage backend. Configures one or more Linux hosts — locally or via SSH — so that `gdscheck -p` (NVIDIA) or `ais-check` (AMD) reports a fully working setup.
+
+The GPU platform is detected per host (`nvidia-smi` vs. devices bound to the `amdgpu` driver), so a single invocation can handle a mixed NVIDIA/AMD fleet. Use `-g` to force a platform.
 
 ## Supported backends
 
-| Backend | Type | Description |
-|---------|------|-------------|
-| `weka` | RDMA | WekaFS with GPU-direct RDMA |
-| `lustre` | RDMA | Lustre / DDN EXAScaler with per-mount RDMA |
-| `nfs` | RDMA | NFS RDMA (includes VAST Data) with per-mount config |
-| `beegfs` | RDMA | BeeGFS with per-mount RDMA |
-| `gpfs` | RDMA | IBM Spectrum Scale / GPFS with per-mount RDMA |
-| `scatefs` | RDMA | ScaTeFS with per-mount RDMA |
-| `nvme` | P2P | Local NVMe via PCIe peer-to-peer DMA (no RDMA) |
-| `auto` | — | Auto-detect from active mounts and hardware (default) |
+| Backend | Type | NVIDIA | AMD | Description |
+|---------|------|--------|-----|-------------|
+| `weka` | RDMA | Yes | No | WekaFS with GPU-direct RDMA |
+| `lustre` | RDMA | Yes | No | Lustre / DDN EXAScaler with per-mount RDMA |
+| `nfs` | RDMA | Yes | Yes* | NFS RDMA (includes VAST Data) with per-mount config |
+| `beegfs` | RDMA | Yes | No | BeeGFS with per-mount RDMA |
+| `gpfs` | RDMA | Yes | No | IBM Spectrum Scale / GPFS with per-mount RDMA |
+| `scatefs` | RDMA | Yes | No | ScaTeFS with per-mount RDMA |
+| `nvme` | P2P | Yes | Yes | Local NVMe via PCIe peer-to-peer DMA (no RDMA) |
+| `auto` | — | Yes | Yes | Auto-detect from active mounts and hardware (default) |
 
 Multiple backends can be configured simultaneously (e.g., `-t lustre,nvme`).
+
+*AMD NFS support is NFS-over-RDMA via the `amdgpu-file` kernel driver (ROCm 7.14+), not the cuFile userspace RDMA stack.
+
+**Why the AMD column is mostly "No":** hipFile has no equivalent of `libcufile_rdma.so`, so the userspace-RDMA filesystems (WEKA, Lustre, BeeGFS, GPFS, ScaTeFS) cannot use GPU direct storage on AMD GPUs today. On AMD hosts, `auto` skips those backends with an informational note; naming one explicitly with `-t` is an error. If AMD adds support upstream, the gate lives in one function (`backend_amd_supported`).
 
 ## What it does
 
@@ -24,7 +30,7 @@ The script runs in two phases:
 1. **Plan** — dry-runs all targets in parallel, showing what would change
 2. **Apply** — after user confirmation, applies changes in parallel
 
-On each host it:
+### On NVIDIA hosts
 
 - Installs GDS packages (`nvidia-gds`) if missing, matched to the installed CUDA version
 - Loads `nvidia_fs` kernel module
@@ -48,10 +54,24 @@ On each host it:
 - Handles NVIDIA's stock `cufile.json` with C-style `//` comments
 - Backs up the original config before writing (`/etc/cufile.json.bak.<timestamp>`)
 
+### On AMD hosts
+
+There is no `cufile.json` equivalent — hipFile is configured through kernel module options and environment variables, so the AMD path is mostly checks plus two small config writes:
+
+- Verifies ROCm 7.2+ is installed (errors below 7.2, warns below 7.14 where hipFile is early-access)
+- Verifies the `amdgpu` kernel module is loaded and the kernel has `CONFIG_PCI_P2PDMA=y` (hard requirement for the P2P fast path)
+- Checks Large BAR is enabled on every GPU (warns if the largest BAR is under 1 GiB)
+- Checks for `libhipfile` and `ais-check` (reports if missing — hipFile ships with ROCm 7.14+ and is not auto-installed)
+- Detects NVMe controllers on GPU PCIe buses (same topology matching as NVIDIA)
+- Writes `/etc/modprobe.d/hipfile-nvme.conf` with `options nvme_core multipath=N` (hipFile does not support multipath NVMe; warns that a reboot is needed if multipath is currently active)
+- Writes `/etc/profile.d/hipfile.sh` with `HIPFILE_ALLOW_COMPAT_MODE=false` (parity with `use_compat_mode=false` on NVIDIA)
+- Flags NVMe mounts that aren't ext4 or xfs (the only filesystems hipFile supports locally)
+- For `nfs`: checks the `amdgpu-file` driver is available (ROCm 7.14+)
+
 ## Usage
 
 ```
-configure_gds.sh [-l] [-c] [-t type] [ip_file|ip ...] [-u user] [-k keyfile] [-p port] [-a] [-v] [-f]
+configure_gds.sh [-l] [-c] [-t type] [-g platform] [ip_file|ip ...] [-u user] [-k keyfile] [-p port] [-a] [-v] [-f]
 ```
 
 ### Options
@@ -59,8 +79,9 @@ configure_gds.sh [-l] [-c] [-t type] [ip_file|ip ...] [-u user] [-k keyfile] [-p
 | Flag | Default | Description |
 |------|---------|-------------|
 | `-l` | — | Run on the local system (no SSH; implied if no hosts given) |
-| `-c` | — | Validate: check GDS config and parse `gdscheck -p` output |
+| `-c` | — | Validate: parse `gdscheck -p` (NVIDIA) or `ais-check` (AMD) output |
 | `-t type` | `auto` | Storage backend: `weka`, `lustre`, `nfs`, `beegfs`, `gpfs`, `scatefs`, `nvme`, `auto`. Comma-separated for multiple. |
+| `-g platform` | `auto` | GPU platform: `nvidia`, `amd`, `auto`. Auto is detected per host. |
 | `-u user` | `root` | SSH username (uses `sudo` automatically if not root) |
 | `-k file` | — | SSH private key file |
 | `-p port` | `22` | SSH port |
@@ -112,6 +133,15 @@ sudo ./configure_gds.sh -c
 
 # Configure then validate
 ./configure_gds.sh hosts.txt -u ubuntu -t weka -f && ./configure_gds.sh hosts.txt -u ubuntu -c
+
+# AMD host: hipFile local NVMe
+sudo ./configure_gds.sh -g amd -t nvme -a
+
+# Mixed NVIDIA/AMD fleet: platform auto-detected per host
+./configure_gds.sh hosts.txt -u ubuntu -a
+
+# Validate AMD hosts (runs ais-check)
+./configure_gds.sh amd_hosts.txt -u ubuntu -c
 ```
 
 ## Example output
@@ -180,9 +210,9 @@ Passed:  2 / 2
 Failed:  0
 ```
 
-## Per-backend cufile.json configuration
+## Per-backend cufile.json configuration (NVIDIA)
 
-Each backend configures specific fields in `/etc/cufile.json`:
+Each backend configures specific fields in `/etc/cufile.json` (AMD hosts have no cufile.json — see "On AMD hosts" above):
 
 | Backend | `fs.*` settings | `properties.*` settings | Mount table? |
 |---------|----------------|------------------------|-------------|
@@ -219,11 +249,20 @@ Each backend configures specific fields in `/etc/cufile.json`:
 - bash 4.2+
 - ssh client
 
-**Target hosts:**
+**Target hosts (NVIDIA):**
 - NVIDIA GPU driver installed (`nvidia-smi` in PATH)
 - RDMA-capable NICs for RDMA backends (`/sys/class/infiniband/` present)
 - NVMe controllers for NVMe backend (`/sys/class/nvme/` present)
 - python3 or jq (for JSON manipulation; python3 preferred)
+- Passwordless sudo if connecting as a non-root user
+
+**Target hosts (AMD):**
+- AMD GPU driver loaded (`amdgpu` bound to the GPUs)
+- ROCm 7.2 or newer (7.14+ recommended; hipFile is production-ready as of 7.14)
+- hipFile installed (`libhipfile`, `ais-check`) — reported if missing, not auto-installed
+- Kernel built with `CONFIG_PCI_P2PDMA=y`
+- Large BAR / Resizable BAR enabled in firmware
+- NVMe mounts on ext4 (`data=ordered`) or xfs; NVMe multipath disabled
 - Passwordless sudo if connecting as a non-root user
 
 ## How GPU-resident detection works
@@ -247,4 +286,15 @@ When no `-t` flag is given (default: `auto`), the script scans the target system
 - **WEKA agent**: checks if the `weka` CLI is available
 - **NVMe**: checks for NVMe controllers in `/sys/class/nvme/`
 
-All detected backends are configured in a single pass. Use `-t` to restrict to specific backends.
+All detected backends are configured in a single pass. Use `-t` to restrict to specific backends. On AMD hosts, detected backends without hipFile support (weka, lustre, beegfs, gpfs, scatefs) are skipped with an informational note.
+
+## Platform detection
+
+When no `-g` flag is given (default: `auto`), each host picks its own platform:
+
+1. `nvidia-smi -L` succeeds → **nvidia**
+2. Otherwise, any PCI device bound to the `amdgpu` driver → **amd**
+3. Both present → **nvidia** wins, with a warning (use `-g amd` to override)
+4. Neither → error
+
+In validation mode (`-c`), version consistency across hosts is checked per platform group (CUDA / nvidia_fs / GDS versions for NVIDIA hosts; ROCm / amdgpu / hipFile versions for AMD hosts), so a mixed fleet doesn't produce false mismatches.
